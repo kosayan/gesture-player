@@ -51,6 +51,7 @@
   #wbox { position:relative; height:96px; background:#09090b; border-top:1px solid var(--line); border-bottom:1px solid var(--line); touch-action:none; overflow:hidden; }
   #wave { position:absolute; inset:0; width:100%; height:100%; }
   #wph { position:absolute; left:50%; top:4px; bottom:4px; width:2px; margin-left:-1px; background:#fff; box-shadow:0 0 6px rgba(255,255,255,.6); pointer-events:none; }
+  #wretry { display:none; position:absolute; left:50%; top:calc(50% + 16px); transform:translateX(-50%); height:30px; padding:0 14px; border:0; border-radius:9px; background:#2a2a30; color:#fff; font-size:12px; font-weight:800; z-index:3; }
   #wmsg { position:absolute; left:0; right:0; top:50%; transform:translateY(-50%); text-align:center; font-size:12px; color:var(--mute); pointer-events:none; }
   #wlabel { position:absolute; left:50%; top:4px; transform:translateX(-50%); font-size:13px; font-weight:800; background:rgba(0,0,0,.6); padding:2px 8px; border-radius:6px; display:none; white-space:nowrap; font-variant-numeric:tabular-nums; pointer-events:none; }
   #wlabel em { font-style:normal; color:rgba(255,255,255,.6); font-weight:600; margin-left:6px; }
@@ -302,7 +303,7 @@
     <div id="fsBar"><button class="fsb" id="fsBack">−2</button><button class="fsb" id="fsPlay"></button><button class="fsb" id="fsFwd">+2</button><button class="fsb" id="fsLoop">ループ</button><button class="fsb" id="fsExit" aria-label="全画面を終わる">✕</button></div>
   </div>
 
-  <div id="wbox"><canvas id="wave"></canvas><div id="wph"></div><div id="wmsg"></div><div id="wlabel"></div></div>
+  <div id="wbox"><canvas id="wave"></canvas><div id="wph"></div><div id="wmsg"></div><button id="wretry">↻ もう一度作る</button><div id="wlabel"></div></div>
 
   <div id="side">
     <!-- 常に上に固定：タイムラインと再生ボタン -->
@@ -454,6 +455,7 @@
     <span class="empty" style="font-size:12px">マーカー・ループ・速度・テンポを、全部の動画ぶんまとめて1つのファイルにする。iPhoneの「ファイル」に保存したり、AirDropで別の端末に送ったりできる</span>
     <input type="file" id="impFile" accept=".json,application/json" hidden>
   </div>
+  <div class="set"><span>今の曲の波形を作り直す</span><button class="k" id="waveRedo" style="width:auto; padding:0 14px; height:36px; margin:0">作り直す</button></div>
   <div class="set"><span>最近の動画を保存する数</span><select id="optKeep"><option value="0">保存しない</option><option value="10">10本</option><option value="30">30本</option><option value="100">100本</option><option value="9999">上限なし</option></select></div>
   <p class="empty" style="margin:12px 2px 0">マーカー・A-B・速度・テンポは動画ごとに自動で保存されるで。音声ファイルも開ける</p>
   <button class="k upd" style="background:#2c2c2e">⟳ アプリを最新版に更新</button>
@@ -481,7 +483,7 @@
   const fmt = s => { if (!isFinite(s)) s = 0; s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60), sec = s % 60; return m + ':' + String(sec).padStart(2, '0'); };
   const fmt1 = s => { if (!isFinite(s)) s = 0; s = Math.max(0, s); const m = Math.floor(s / 60), sec = s - m * 60; return m + ':' + (sec < 10 ? '0' : '') + sec.toFixed(1); };
 
-  const APP_VERSION = '2026.11.25-1';
+  const APP_VERSION = '2026.12.08-1';
   document.querySelectorAll('.ver').forEach(el => el.textContent = 'バージョン ' + APP_VERSION);
   document.querySelectorAll('.upd').forEach(btn => btn.addEventListener('click', async () => {
     const label = btn.textContent; btn.textContent = '確認中…';
@@ -1208,35 +1210,73 @@
   //      MP3 … 適当な大きさに区切って少しずつデコード
   let peaksF = null, pmax = 0, waveJob = 0; // 作成中は生の値（Float）＋最大値で持って、少しずつ描く
   const WHOLE_MAX = store.get('wholeMax', 120e6); // これより大きいファイルは少しずつ読む
-  async function loadPeaks(id, blob){
+  // 波形づくり：いくつかの方法を順番に試して、一番最後まで描けたものを使う
+  //  ・失敗した結果（真っ平ら・途中まで）は保存せえへん → 次に開いた時にまた作り直す
+  let waveErr = '';
+  async function loadPeaks(id, blob, force){
     const job = ++waveJob;
-    peaks = null; peaksF = null; pmax = 0;
-    const saved = await get('peaks', id);
-    if (saved && saved.data && saved.v === PEAK_V && id === curId) { peaks = saved.data; $('wmsg').textContent = ''; kick(); return; }
+    peaks = null; peaksF = null; pmax = 0; $('wretry').style.display = 'none';
+    const saved = force ? null : await get('peaks', id);
+    if (saved && saved.data && saved.v === PEAK_V && id === curId && savedOk(saved.data)) { peaks = saved.data; $('wmsg').textContent = ''; kick(); return; }
     const alive = () => job === waveJob && id === curId;
-    try {
-      const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-      const tag = String.fromCharCode(...head.slice(4, 8)), riff = String.fromCharCode(...head.slice(0, 4));
-      const dur = v.duration || 600;
-      peaksF = new Float32Array(Math.ceil(dur * PPS) + PPS);
-      if (blob.size <= WHOLE_MAX) await wholeDecode(blob, alive);
-      else if (tag === 'ftyp' || tag === 'moov' || tag === 'mdat' || tag === 'wide' || tag === 'free') await mp4Peaks(blob, alive);
-      else if (riff === 'RIFF') await wavPeaks(blob, alive);
-      else await mp3Peaks(blob, alive);
+    let head, tag = '', riff = '';
+    try { head = new Uint8Array(await blob.slice(0, 16).arrayBuffer()); tag = String.fromCharCode(...head.slice(4, 8)); riff = String.fromCharCode(...head.slice(0, 4)); } catch(e){}
+    const dur = v.duration && isFinite(v.duration) ? v.duration : 600;
+    const isMp4 = ['ftyp','moov','mdat','wide','free','skip','pnot'].includes(tag);
+    const big = blob.size > WHOLE_MAX;
+    const plan = [];
+    if (isMp4) { plan.push(['mp4', mp4Peaks]); if (blob.size <= 200e6) plan.push(['whole', wholeDecode]); plan.push(['mp4s', mp4PeaksStream]); }
+    else if (riff === 'RIFF') { plan.push(['wav', wavPeaks]); if (!big) plan.push(['whole', wholeDecode]); }
+    else { if (!big) plan.push(['whole', wholeDecode]); plan.push(['chunk', mp3Peaks]); }
+    let best = null; const errs = [];
+    for (const [name, fn] of plan) {
       if (!alive()) return;
-      finishPeaks(id);
-    } catch(e) {
-      if (alive()) { if (pmax > 0) finishPeaks(id); else { peaksF = null; $('wmsg').textContent = '波形を作れへんかった（再生はできる）'; } }
+      peaksF = new Float32Array(Math.ceil(dur * PPS) + PPS); pmax = 0;
+      try { await fn(blob, alive); } catch(e) { errs.push(name + ':' + (e && e.message || e)); }
+      if (!alive()) return;
+      if (pmax > 0) {
+        const cov = coverage(peaksF, dur);
+        if (!best || cov > best.cov) best = { f:peaksF, mx:pmax, cov };
+        if (cov > 0.97) break; // 最後まで描けた
+      } else if (!errs.length || !errs[errs.length - 1].startsWith(name)) errs.push(name + ':無音');
     }
+    if (best) { peaksF = best.f; pmax = best.mx; finishPeaks(id); return; }
+    peaksF = null; waveErr = errs.join(' / ');
+    $('wmsg').textContent = '波形を作れへんかった（再生はできる）'; $('wretry').style.display = 'block'; kick();
   }
-  function finishPeaks(id){
+  // 前に保存した波形が真っ平ら・途中までなら使わずに作り直す
+  function savedOk(d){
+    const dur = v.duration && isFinite(v.duration) ? v.duration : 0; let last = -1;
+    for (let i = d.length - 1; i >= 0; i--) if (d[i] > 6) { last = i; break; }
+    if (last < 0) return false;
+    return !dur || (last / PPS + 3) / dur > 0.9;
+  }
+  $('waveRedo').onclick = () => { if (!curBlob || !curId) return; del('peaks', curId); $('sheet').classList.remove('open'); $('wmsg').textContent = '波形を準備中…'; loadPeaks(curId, curBlob, true); };
+  // どこまで波形が描けたか（最後に音があった位置 ÷ 曲の長さ）
+  function coverage(f, dur){
+    const th = pmax * 0.003; let last = 0;
+    for (let i = f.length - 1; i >= 0; i--) if (f[i] > th) { last = i; break; }
+    return Math.min(1, (last / PPS + 3) / dur); // 曲の最後の数秒が無音でもOK
+  }
+  ['touchstart','touchmove','touchend'].forEach(ev => $('wretry').addEventListener(ev, e => e.stopPropagation()));
+  $('wretry').addEventListener('click', e => { e.stopPropagation(); if (curBlob && curId) { del('peaks', curId); $('wmsg').textContent = '波形を準備中…'; loadPeaks(curId, curBlob, true); } });
+  function finishPeaks(id, keep = true){
     const n = peaksF.length, data = new Uint8Array(n), mx = pmax || 1;
     for (let i = 0; i < n; i++) data[i] = Math.round(Math.sqrt(Math.min(1, peaksF[i] / mx)) * 255);
     peaks = data; peaksF = null; $('wmsg').textContent = ''; kick();
-    put('peaks', { id, data, v:PEAK_V }).catch(()=>{});
+    if (keep) put('peaks', { id, data, v:PEAK_V }).catch(()=>{});
   }
   const OAC = () => window.OfflineAudioContext || window.webkitOfflineAudioContext;
-  const decode = (ctx, buf) => new Promise((res, rej) => { const p = ctx.decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
+  const decode = (ctx, buf, ms = 30000) => new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('decode timeout')), ms); // iPhoneで返事が来ないまま止まるのを防ぐ
+    const ok = x => { clearTimeout(t); res(x); }, ng = e => { clearTimeout(t); rej(e || new Error('decode')); };
+    try { const p = ctx.decodeAudioData(buf, ok, ng); if (p && p.then) p.then(ok, ng); } catch(e){ ng(e); }
+  });
+  // OfflineAudioContext：低いサンプルレートを受け付けない端末もあるので、ダメなら上げて作り直す
+  function makeOAC(len, sr){
+    for (const r of [sr, 22050, 44100, 48000]) { try { return new (OAC())(1, Math.max(1, Math.ceil(len * r / sr)), r); } catch(e){} }
+    throw new Error('OfflineAudioContext');
+  }
   // デコードした音から、startSec の位置に波形を書き込む
   function addBuffer(ab, startSec){
     const chs = []; for (let c = 0; c < ab.numberOfChannels; c++) chs.push(ab.getChannelData(c));
@@ -1252,9 +1292,9 @@
   async function wholeDecode(blob, alive){
     progress(0.1);
     const dur = v.duration || 600, sr = dur > 1800 ? 3000 : dur > 600 ? 6000 : 11025;
-    const ctx = new (OAC())(1, Math.max(1, Math.ceil(dur * sr)), sr);
+    const ctx = makeOAC(Math.ceil(dur * sr), sr);
     const buf = await blob.arrayBuffer(); if (!alive()) return;
-    const ab = await decode(ctx, buf); if (!alive()) return;
+    const ab = await decode(ctx, buf, 90000); if (!alive()) return;
     addBuffer(ab, 0);
   }
   // ---- MP4/MOV/M4A ----
@@ -1296,10 +1336,14 @@
     if (!track) throw new Error('no audio');
     const trak = file.getTrackById(track.id), smp = trak && trak.samples;
     if (!smp || !smp.length) return mp4PeaksStream(blob, alive);
-    const ot = parseInt(String(track.codec).split('.').pop(), 10), prof = ot >= 1 && ot <= 4 ? ot : 2;
+    const codec = String(track.codec || '').toLowerCase();
+    if (/^(lpcm|sowt|twos|in24|in32|fl32|fl64|ipcm|raw )/.test(codec)) return mp4Pcm(blob, alive, smp, codec, track);
+    if (/^mp4a\.(6b|69)|^\.mp3|^mp3/.test(codec)) return mp4Raw(blob, alive, smp);
+    if (!/^mp4a/.test(codec)) throw new Error('codec ' + codec);
+    const ot = parseInt(codec.split('.').pop(), 10), prof = ot >= 1 && ot <= 4 ? ot : 2;
     let fi = FREQS.indexOf(track.audio.sample_rate); if (fi < 0) fi = 4;
     const chn = Math.min(7, track.audio.channel_count || 2);
-    const ctx = new (OAC())(1, 1, 8000);
+    const ctx = makeOAC(1, 8000);
     let frames = [], frameBytes = 0, chunkStart = null, pending = Promise.resolve();
     const flushChunk = () => {
       if (!frames.length) return;
@@ -1326,8 +1370,42 @@
     }
     flushChunk(); await pending;
   }
+  // MP4の中身がMP3の時：そのままつないでデコード
+  async function mp4Raw(blob, alive, smp){
+    const ctx = makeOAC(1, 8000), n = smp.length; let i = 0;
+    while (i < n && alive()) {
+      const j = Math.min(n, i + 1200), st = smp[i].cts / smp[i].timescale, parts = []; let tot = 0;
+      for (let k = i; k < j; k++) { const d = new Uint8Array(await blob.slice(smp[k].offset, smp[k].offset + smp[k].size).arrayBuffer()); parts.push(d); tot += d.length; }
+      const out = new Uint8Array(tot); let o = 0; for (const d of parts) { out.set(d, o); o += d.length; }
+      try { addBuffer(await decode(ctx, out.buffer), st); kick(); } catch(e){}
+      i = j; progress(i / n);
+    }
+  }
+  // MOVの中身が非圧縮（カメラで撮った動画に多い）の時：数字を直接読む
+  async function mp4Pcm(blob, alive, smp, codec, track){
+    const ch = track.audio.channel_count || 2, sr = track.audio.sample_rate || 48000;
+    let bits = track.audio.sample_size || 16, le = codec === 'sowt' || codec === 'lpcm', fl = codec.startsWith('fl');
+    if (codec === 'in24') bits = 24; if (codec === 'in32' || codec === 'fl32') bits = 32; if (codec === 'fl64') bits = 64;
+    const bps = bits / 8, frame = bps * ch, spb = sr / PPS, n = smp.length;
+    const rd = (dv, o) => fl ? (bps === 8 ? dv.getFloat64(o, le) : dv.getFloat32(o, le)) : bps === 2 ? dv.getInt16(o, le) / 32768 : bps === 3 ? (le ? (dv.getUint8(o) | (dv.getUint8(o+1) << 8) | (dv.getInt8(o+2) << 16)) : ((dv.getInt8(o) << 16) | (dv.getUint8(o+1) << 8) | dv.getUint8(o+2))) / 8388608 : bps === 4 ? dv.getInt32(o, le) / 2147483648 : (dv.getUint8(o) - 128) / 128;
+    let i = 0;
+    while (i < n && alive()) {
+      const ws = smp[i].offset, we = Math.min(blob.size, ws + 4 * 1024 * 1024);
+      const dv = new DataView(await blob.slice(ws, we).arrayBuffer()); const i0 = i;
+      while (i < n && smp[i].offset + smp[i].size <= we) {
+        const sm = smp[i], base = sm.offset - ws, nf = Math.floor(sm.size / frame), t0 = sm.cts / sm.timescale * sr;
+        for (let f = 0; f < nf; f += 4) {
+          let m = 0; for (let c = 0; c < ch; c++) { let x = rd(dv, base + f * frame + c * bps); x = x < 0 ? -x : x; if (x > m) m = x; }
+          const idx = Math.floor((t0 + f) / spb); if (idx < peaksF.length && m > peaksF[idx]) peaksF[idx] = m; if (m > pmax) pmax = m;
+        }
+        i++;
+      }
+      if (i === i0) i++;
+      progress(i / n); await new Promise(r => setTimeout(r, 0));
+    }
+  }
   async function mp4PeaksStream(blob, alive){
-    const ctx = new (OAC())(1, 1, 8000);
+    const ctx = makeOAC(1, 8000);
     const file = MP4Box.createFile();
     let track = null, prof = 2, fi = 4, chn = 2, frames = [], frameBytes = 0, chunkStart = null, pending = Promise.resolve(), done = false, fail = null;
     const flushChunk = () => {
@@ -1409,7 +1487,7 @@
   }
   // ---- MP3 など ----
   async function mp3Peaks(blob, alive){
-    const ctx = new (OAC())(1, 1, 8000), CH = 2 * 1024 * 1024;
+    const ctx = makeOAC(1, 8000), CH = 2 * 1024 * 1024;
     let off = 0, t = 0;
     while (off < blob.size && alive()) {
       const buf = await blob.slice(off, Math.min(blob.size, off + CH)).arrayBuffer();
